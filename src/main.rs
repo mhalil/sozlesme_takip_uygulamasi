@@ -2577,6 +2577,7 @@ fn load_tender_summaries(status_filter: i32, filter: &str) -> Result<(Vec<Tender
         total_sum2 += a.total_amount;
         remaining_sum2 += a.remaining_amount;
         out.push(TenderSummaryRow {
+            selected: false,
             ikn: a.ikn.into(),
             firma: a.firma.into(),
             ihale: a.ihale.into(),
@@ -2923,16 +2924,10 @@ fn main() -> Result<(), slint::PlatformError> {
             sort_tum_rows(&mut filtered, ui.get_tum_sort_col(), ui.get_tum_sort_desc());
         }
         if active_tab == 0 {
-            let limit = ui.get_card_filter_limit();
-            if limit > 0 {
-                let firma_selected = !firma_sel.trim().is_empty() && firma_sel.trim() != "Tümü";
-                if firma_selected {
-                    // Firma seçiliyken: seçili her ihaleye ait ilk 2 kayıt.
-                    filtered = limit_rows_per_tender(filtered, limit as usize);
-                } else {
-                    filtered.truncate(limit as usize);
-                }
-            }
+            // Güncel sayfa: ödeme belgesi oluşturuldu (s_odeme) işaretli kayıtlar gösterilmez.
+            // Her sözleşme (IKN + Yüklenici Firma) için s_odeme işaretli olmayan ilk 2 kayıt gösterilir.
+            filtered.retain(|r| !r.s_odeme);
+            filtered = limit_rows_per_tender(filtered, 2);
         }
         let fn_ = filtered.len();
         if is_tum {
@@ -6697,6 +6692,203 @@ fn main() -> Result<(), slint::PlatformError> {
         compute_date_shift_preview(&ui);
     });
 
+    fn shift_date_str(raw: &str, days: i64) -> Option<String> {
+        let head = raw.trim().get(..10).unwrap_or(raw.trim());
+        if head.is_empty() || days == 0 { return None; }
+        chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d")
+            .ok()
+            .map(|d| (d + chrono::Duration::days(days)).format("%Y-%m-%d").to_string())
+    }
+    fn fmt_date_tr(raw: &str) -> String {
+        let head = raw.trim().get(..10).unwrap_or(raw.trim());
+        chrono::NaiveDate::parse_from_str(head, "%Y-%m-%d")
+            .map(|d| d.format("%d.%m.%Y").to_string())
+            .unwrap_or_else(|_| head.to_string())
+    }
+
+    let ui_weak_open_bulk_shift = ui.as_weak();
+    ui.on_open_bulk_date_shift(move || {
+        let Some(ui) = ui_weak_open_bulk_shift.upgrade() else { return; };
+        // collect selected tender rows (if any) else use ctx row
+        let mut pairs: Vec<(String,String)> = Vec::new();
+        let model = ui.get_tender_rows();
+        for i in 0..model.row_count() {
+            if let Some(r) = model.row_data(i) {
+                if r.selected {
+                    pairs.push((r.ikn.to_string(), r.firma.to_string()));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            let ikn = ui.get_ctx_ikn().to_string();
+            let firma = ui.get_ctx_firma().to_string();
+            if ikn.trim().is_empty() { ui.set_status("Sözleşme seçin".into()); return; }
+            pairs.push((ikn, firma));
+        }
+        // unique
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        pairs.retain(|(i,f)| seen.insert(format!("{}||{}", i, f)));
+
+        let db_path = resolve_db_path();
+        let mut rowids: Vec<i64> = Vec::new();
+        if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            for (ikn, firma) in &pairs {
+                if let Ok(mut stmt) = conn.prepare(r#"SELECT rowid FROM data WHERE "IKN"=?1 AND "Yuklenici Firma"=?2"#) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params![ikn, firma], |r| r.get::<_, i64>(0)) {
+                        for rr in rows.flatten() { rowids.push(rr); }
+                    }
+                }
+            }
+        }
+        if rowids.is_empty() { ui.set_status("Kaydırılacak kayıt bulunamadı".into()); return; }
+        ui.set_bulk_shift_rowids(rowids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",").into());
+        ui.set_bulk_shift_days("0".into());
+        ui.set_bulk_shift_all(true);
+        ui.set_bulk_shift_ihale(true);
+        ui.set_bulk_shift_sozlesme(true);
+        ui.set_bulk_shift_ise_baslama(true);
+        ui.set_bulk_shift_parti_teslim(true);
+        ui.set_bulk_shift_preview(slint::ModelRc::new(slint::VecModel::from(Vec::<DateShiftPreviewRow>::new())));
+        ui.set_bulk_shift_open(true);
+        ui.invoke_preview_bulk_date_shift();
+    });
+
+    let ui_weak_cancel_bulk_shift = ui.as_weak();
+    ui.on_cancel_bulk_date_shift(move || {
+        let Some(ui) = ui_weak_cancel_bulk_shift.upgrade() else { return; };
+        ui.set_bulk_shift_open(false);
+    });
+
+    let ui_weak_prev_bulk = ui.as_weak();
+    ui.on_preview_bulk_date_shift(move || {
+        let Some(ui) = ui_weak_prev_bulk.upgrade() else { return; };
+        let days: i64 = ui.get_bulk_shift_days().to_string().trim().parse().unwrap_or(0);
+        let rowids: Vec<i64> = ui.get_bulk_shift_rowids().to_string().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        let mut out: Vec<DateShiftPreviewRow> = Vec::new();
+        if rowids.is_empty() || days == 0 { ui.set_bulk_shift_preview(slint::ModelRc::new(slint::VecModel::from(out))); return; }
+        let db_path = resolve_db_path();
+        let Ok(conn) = rusqlite::Connection::open(&db_path) else { ui.set_bulk_shift_preview(slint::ModelRc::new(slint::VecModel::from(out))); return; };
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        // unique contracts by IKN+Firma
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for rid in &rowids {
+            let row = conn.query_row(
+                r#"SELECT "IKN", "Yuklenici Firma", "Ihale Tarihi", "Sozlesme Tarihi", "Ise Baslama Tarihi" FROM data WHERE rowid=?1"#,
+                [rid],
+                |r| Ok((value_to_string(r.get::<_, rusqlite::types::Value>(0)?), value_to_string(r.get::<_, rusqlite::types::Value>(1)?), value_to_string(r.get::<_, rusqlite::types::Value>(2)?), value_to_string(r.get::<_, rusqlite::types::Value>(3)?), value_to_string(r.get::<_, rusqlite::types::Value>(4)?))),
+            ).ok();
+            let Some((ikn, firma, ihale_t, soz_t, ise_t)) = row else { continue; };
+            let key = format!("{}||{}", ikn, firma);
+            if !seen.insert(key.clone()) { continue; }
+            let label_base = if firma.trim().is_empty() { ikn.clone() } else { format!("{} / {}", ikn, firma) };
+            if ui.get_bulk_shift_ihale() {
+                if let Some(newd) = shift_date_str(&ihale_t, days) {
+                    out.push(DateShiftPreviewRow { ihale_parti: format!("[İhale Tarihi] {}", label_base).into(), eski_tarih: fmt_date_tr(&ihale_t).into(), yeni_tarih: fmt_date_tr(&newd).into() });
+                }
+            }
+            if ui.get_bulk_shift_sozlesme() {
+                if let Some(newd) = shift_date_str(&soz_t, days) {
+                    out.push(DateShiftPreviewRow { ihale_parti: format!("[Sözleşme Tarihi] {}", label_base).into(), eski_tarih: fmt_date_tr(&soz_t).into(), yeni_tarih: fmt_date_tr(&newd).into() });
+                }
+            }
+            if ui.get_bulk_shift_ise_baslama() {
+                if let Some(newd) = shift_date_str(&ise_t, days) {
+                    out.push(DateShiftPreviewRow { ihale_parti: format!("[İşe Başlama] {}", label_base).into(), eski_tarih: fmt_date_tr(&ise_t).into(), yeni_tarih: fmt_date_tr(&newd).into() });
+                }
+            }
+        }
+        ui.set_bulk_shift_preview(slint::ModelRc::new(slint::VecModel::from(out)));
+    });
+
+    let ui_weak_adj_bulk = ui.as_weak();
+    ui.on_adjust_bulk_shift_days(move |delta| {
+        let Some(ui) = ui_weak_adj_bulk.upgrade() else { return; };
+        let cur: i64 = ui.get_bulk_shift_days().to_string().trim().parse().unwrap_or(0);
+        ui.set_bulk_shift_days((cur + delta as i64).to_string().into());
+        let _ = ui.invoke_preview_bulk_date_shift();
+    });
+
+    let ui_weak_save_bulk_shift = ui.as_weak();
+    ui.on_save_bulk_date_shift(move || {
+        let Some(ui) = ui_weak_save_bulk_shift.upgrade() else { return; };
+        let days: i64 = ui.get_bulk_shift_days().to_string().trim().parse().unwrap_or(0);
+        if days == 0 { ui.set_status("Kaydırılacak gün sayısı 0 olamaz".into()); return; }
+        let rowids: Vec<i64> = ui.get_bulk_shift_rowids().to_string().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if rowids.is_empty() { ui.set_status("Seçili kayıt yok".into()); return; }
+        let do_ihale = ui.get_bulk_shift_ihale();
+        let do_soz = ui.get_bulk_shift_sozlesme();
+        let do_ise = ui.get_bulk_shift_ise_baslama();
+        let do_parti = ui.get_bulk_shift_parti_teslim();
+        if !(do_ihale || do_soz || do_ise || do_parti) { ui.set_status("Kaydırılacak tarih alanı seçin".into()); return; }
+        let db_path = resolve_db_path();
+        let user = ui.get_current_user().to_string();
+        let audit = format!("Toplu Tarih Kaydırma ({} gün): {} ({})", days, user, chrono::Local::now().format("%d.%m.%Y %H:%M"));
+        let result = (|| -> Result<usize, String> {
+            let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
+            conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+            let mut n = 0usize;
+            // unique contracts for contract-level fields
+            let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for rid in &rowids {
+                let row = conn.query_row(
+                    r#"SELECT "IKN", "Yuklenici Firma", "Ihale Tarihi", "Sozlesme Tarihi", "Ise Baslama Tarihi", "Parti Son Teslim Tarihi" FROM data WHERE rowid=?1"#,
+                    [rid],
+                    |r| Ok((value_to_string(r.get::<_, rusqlite::types::Value>(0)?), value_to_string(r.get::<_, rusqlite::types::Value>(1)?), value_to_string(r.get::<_, rusqlite::types::Value>(2)?), value_to_string(r.get::<_, rusqlite::types::Value>(3)?), value_to_string(r.get::<_, rusqlite::types::Value>(4)?), value_to_string(r.get::<_, rusqlite::types::Value>(5)?))),
+                ).ok();
+                let Some((ikn, firma, ihale_t, soz_t, ise_t, teslim_t)) = row else { continue; };
+                let key = format!("{}||{}", ikn, firma);
+                if seen.insert(key.clone()) {
+                    let new_ihale = if do_ihale { shift_date_str(&ihale_t, days) } else { None };
+                    let new_soz = if do_soz { shift_date_str(&soz_t, days) } else { None };
+                    let new_ise = if do_ise { shift_date_str(&ise_t, days) } else { None };
+                    if new_ihale.is_some() || new_soz.is_some() || new_ise.is_some() {
+                        conn.execute(
+                            r#"UPDATE data SET "Ihale Tarihi"=COALESCE(?1,"Ihale Tarihi"), "Sozlesme Tarihi"=COALESCE(?2,"Sozlesme Tarihi"), "Ise Baslama Tarihi"=COALESCE(?3,"Ise Baslama Tarihi"), "SonGuncelleme"=?4 WHERE "IKN"=?5 AND "Yuklenici Firma"=?6"#,
+                            rusqlite::params![new_ihale, new_soz, new_ise, audit, ikn, firma],
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
+                if do_parti {
+                    if let Some(new_teslim) = shift_date_str(&teslim_t, days) {
+                        // recalc delivery duration using (possibly shifted) ise baslama
+                        let ise_effective = if do_ise { shift_date_str(&ise_t, days).unwrap_or_else(|| ise_t.clone()) } else { ise_t.clone() };
+                        let new_date_opt = parse_date_opt("", &new_teslim).ok().flatten();
+                        let ise_opt = parse_date_opt("", &ise_effective).ok().flatten();
+                        let yeni_sure = calc_teslim_suresi(ise_opt, new_date_opt);
+                        conn.execute(
+                            r#"UPDATE data SET "Parti Son Teslim Tarihi"=?1, "Parti Teslim Suresi"=?2, "SonGuncelleme"=?3 WHERE rowid=?4"#,
+                            rusqlite::params![new_teslim, yeni_sure, audit, rid],
+                        ).map_err(|e| e.to_string())?;
+                        n += 1;
+                    }
+                } else {
+                    // if ise baslama shifted, recalc part delivery durations for this row
+                    if do_ise {
+                        if let Some(new_ise) = shift_date_str(&ise_t, days) {
+                            let new_date_opt = parse_date_opt("", &teslim_t).ok().flatten();
+                            let ise_opt = parse_date_opt("", &new_ise).ok().flatten();
+                            let yeni_sure = calc_teslim_suresi(ise_opt, new_date_opt);
+                            conn.execute(
+                                r#"UPDATE data SET "Parti Teslim Suresi"=?1, "SonGuncelleme"=?2 WHERE rowid=?3"#,
+                                rusqlite::params![yeni_sure, audit, rid],
+                            ).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+            }
+            Ok(n)
+        })();
+        match result {
+            Ok(n) => {
+                ui.set_status(format!("Tarih kaydırma uygulandı (parti güncellenen: {}, {} gün)", n, days).into());
+                ui.set_bulk_shift_open(false);
+                ui.invoke_load_data();
+            }
+            Err(e) => ui.set_status(format!("HATA: {}", e).into()),
+        }
+    });
+
     // adjust-date-shift-days
     let ui_weak_adj_ds = ui.as_weak();
     ui.on_adjust_date_shift_days(move |delta| {
@@ -7459,6 +7651,23 @@ fn main() -> Result<(), slint::PlatformError> {
         )));
     });
 
+    // select-all-visible-tenders (Sözleşme Bilgileri sayfasında Ctrl+A)
+    let ui_weak_sel_tenders = ui.as_weak();
+    ui.on_select_all_visible_tenders(move || {
+        let Some(ui) = ui_weak_sel_tenders.upgrade() else { return; };
+        if ui.get_active_tab() != 3 { return; }
+        let model = ui.get_tender_rows();
+        let mut rows: Vec<TenderSummaryRow> = Vec::new();
+        for i in 0..model.row_count() {
+            if let Some(r) = model.row_data(i) { rows.push(r); }
+        }
+        let all_selected = !rows.is_empty() && rows.iter().all(|r| r.selected);
+        for r in &mut rows { r.selected = !all_selected; }
+        let count = rows.iter().filter(|r| r.selected).count();
+        ui.set_tender_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
+        ui.set_status(format!("{} sözleşme seçildi", count).into());
+    });
+
     // apply-tender-filter (Python kart sağ tık: bu ihaleye filtre uygula)
     let ui_weak_atf = ui.as_weak();
     ui.on_apply_tender_filter(move |rowid| {
@@ -7823,6 +8032,7 @@ mod tests {
     #[test]
     fn tender_sort_toplam_and_kalan_columns() {
         let mk = |toplam: &str, kalan: &str| super::TenderSummaryRow {
+            selected: false,
             ikn: "2026/1".into(),
             firma: "Firma".into(),
             ihale: "İhale".into(),

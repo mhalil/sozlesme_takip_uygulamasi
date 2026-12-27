@@ -108,6 +108,7 @@ export struct PartRow {
 }
 
 export struct TenderSummaryRow {
+    selected: bool,
     ikn: string,
     firma: string,
     ihale: string,
@@ -593,6 +594,16 @@ export component MainWindow inherits Window {
     in-out property <string> date-shift-rowids: "";
     in-out property <string> date-shift-days: "";
     in-out property <[DateShiftPreviewRow]> date-shift-preview: [];
+    // Toplu düzenleme > Tarih Kaydır
+    in-out property <bool> bulk-shift-open: false;
+    in-out property <string> bulk-shift-rowids: "";
+    in-out property <string> bulk-shift-days: "0";
+    in-out property <bool> bulk-shift-all: true;
+    in-out property <bool> bulk-shift-ihale: true;
+    in-out property <bool> bulk-shift-sozlesme: true;
+    in-out property <bool> bulk-shift-ise-baslama: true;
+    in-out property <bool> bulk-shift-parti-teslim: true;
+    in-out property <[DateShiftPreviewRow]> bulk-shift-preview: [];
     // settings state
     in-out property <bool> settings-editing: false;
     in-out property <int> settings-active-tab: 0; // 0=Sütun Ayarları, 1=Bilgi Kartları, 2=Laboratuvarlar, 3=İhale Türü, 4=İhale Usulü, 5=Ambarlar, 6=Yedek Yönetimi, 7=Görünüm
@@ -736,6 +747,8 @@ export component MainWindow inherits Window {
     callback refresh-tum-table();
     callback select-all-visible-tum();
     callback clear-tum-selection();
+    callback select-all-visible-tenders();
+    callback toggle-tender-select(int);
     callback load-tenders();
     callback select-tender(string, string);
     callback export-excel();
@@ -979,6 +992,11 @@ export component MainWindow inherits Window {
     callback cancel-date-shift();
     callback preview-date-shift();
     callback adjust-date-shift-days(int);
+    callback preview-bulk-date-shift();
+    callback save-bulk-date-shift();
+    callback adjust-bulk-shift-days(int);
+    callback open-bulk-date-shift();
+    callback cancel-bulk-date-shift();
     callback recalc-edit-delivery();
     callback recalc-all-delivery-durations();
 
@@ -1040,6 +1058,10 @@ export component MainWindow inherits Window {
                 }
                 if (root.active-tab == 1 && !root.editing && !root.settings-editing && !root.user-mgmt-editing && !root.detail-editing && !root.bulk-editing && !root.firm-detail-editing && !root.batch-editing && !root.about-open && !root.shortcuts-open) {
                     root.select-all-visible-tum();
+                    return accept;
+                }
+                if (root.active-tab == 3 && !root.editing && !root.settings-editing && !root.user-mgmt-editing && !root.detail-editing && !root.bulk-editing && !root.firm-detail-editing && !root.batch-editing && !root.about-open && !root.shortcuts-open) {
+                    root.select-all-visible-tenders();
                     return accept;
                 }
             }
@@ -1142,6 +1164,7 @@ export component MainWindow inherits Window {
                 if (root.detail-editing) { root.close-detail(); return accept; }
                 if (root.bulk-editing) { root.cancel-bulk-edit(); return accept; }
                 if (root.date-shift-editing) { root.cancel-date-shift(); return accept; }
+                if (root.bulk-shift-open) { root.cancel-bulk-date-shift(); return accept; }
                 if (root.firm-detail-editing) { root.close-firm-detail(); return accept; }
             }
             return reject;
@@ -1406,7 +1429,7 @@ export component MainWindow inherits Window {
                     height: 100%;
                     for t[idx] in root.tender-rows: Rectangle {
                         height: 30px;
-                        background: (root.selected-ikn == t.ikn && root.selected-firma == t.firma) ? #dbeafe : (mod(idx, 2) == 0 ? #ffffff : #eef2f7);
+                        background: t.selected ? #bfdbfe : ((root.selected-ikn == t.ikn && root.selected-firma == t.firma) ? #dbeafe : (mod(idx, 2) == 0 ? #ffffff : #eef2f7));
                         border-width: 1px;
                         border-color: #cbd5e1;
                         TouchArea {
@@ -1420,6 +1443,8 @@ export component MainWindow inherits Window {
                                     root.ctx-firma = t.firma;
                                     root.ctx-ihale = t.ihale;
                                     root.ctx-title = t.ikn + " / " + t.firma;
+                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
+                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
                                     root.ctx-open = true;
                                 }
                             }
@@ -1462,7 +1487,6 @@ export component MainWindow inherits Window {
                 spacing: 8px;
                 min-height: 28px;
                 Text { text: "Seçili Sözleşmenin Parti Bilgileri"; font-size: UiStyle.label-font-size; font-weight: 700; color: #1e3a8a; vertical-alignment: center; }
-                if root.selected-ikn != "" : AppButton { text: "Yeni Parti"; clicked => { root.open-batch(); } }
                 Rectangle { horizontal-stretch: 1; }
                 Text { text: root.detail-total-label; font-size: UiStyle.label-font-size; font-weight: 700; color: #dc2626; vertical-alignment: center; }
             }
@@ -1713,8 +1737,8 @@ export component MainWindow inherits Window {
                                     root.selected-firma = row.firma;
                                     root.selected-ihale = row.ihale;
                                     root.ctx-title = row.ikn + " / " + row.firma;
-                                    root.ctx-x = parent.absolute-position.x + self.mouse-x;
-                                    root.ctx-y = parent.absolute-position.y + self.mouse-y;
+                                    root.ctx-x = self.absolute-position.x + self.mouse-x;
+                                    root.ctx-y = self.absolute-position.y + self.mouse-y;
                                     root.ctx-open = true;
                                 }
                             }
@@ -2599,8 +2623,8 @@ export component MainWindow inherits Window {
                                             root.selected-firma = row.firma;
                                             root.selected-ihale = row.ihale;
                                             root.ctx-title = row.ikn + " / " + row.firma + " / Parti " + row.parti_no;
-                                            root.ctx-x = parent.absolute-position.x + self.mouse-x;
-                                            root.ctx-y = parent.absolute-position.y + self.mouse-y;
+                                            root.ctx-x = self.absolute-position.x + self.mouse-x;
+                                            root.ctx-y = self.absolute-position.y + self.mouse-y;
                                             root.tum-context-select(row.rowid);
                                             root.ctx-open = true;
                                         }
@@ -3563,6 +3587,8 @@ export component MainWindow inherits Window {
                 // Sözleşme listesi (Python TenderWidget.show_tender_context_menu)
                 if root.ctx-kind == "tender" : Rectangle { height: 30px; border-radius: 3px; background: ta1.has-hover ? #3b82f6 : transparent; ta1 := TouchArea { clicked => { root.ctx-open = false; root.open-bulk-edit(); } }
                     HorizontalLayout { padding-left: 10px; padding-right: 10px; Text { text: "📦 Seçili İhaleleri Topluca Düzenle"; vertical-alignment: center; font-size: UiStyle.label-font-size; color: ta1.has-hover ? #ffffff : #1e293b; } } }
+                if root.ctx-kind == "tender" : Rectangle { height: 30px; border-radius: 3px; background: ta2.has-hover ? #3b82f6 : transparent; ta2 := TouchArea { clicked => { root.ctx-open = false; root.open-bulk-date-shift(); } }
+                    HorizontalLayout { padding-left: 10px; padding-right: 10px; Text { text: "📅 Tarih Kaydır"; vertical-alignment: center; font-size: UiStyle.label-font-size; color: ta2.has-hover ? #ffffff : #1e293b; } } }
 
                 // Güncel kart (Python ClickableCard.contextMenuEvent)
                 if root.ctx-kind == "card" : Rectangle { height: 30px; border-radius: 3px; background: ca1.has-hover ? #3b82f6 : transparent; ca1 := TouchArea { clicked => { root.ctx-open = false; root.open-bulk-edit(); } }
@@ -5281,7 +5307,7 @@ export component MainWindow inherits Window {
                                 TouchArea { mouse-cursor: pointer; clicked => { root.bulk-tab = 1; } }
                             }
                             Rectangle {
-                                width: 180px;
+                                width: 170px;
                                 height: 34px;
                                 border-radius: 6px;
                                 background: root.bulk-tab == 2 ? #2563eb : #dbeafe;
@@ -5809,6 +5835,112 @@ export component MainWindow inherits Window {
                             alignment: end;
                             AppButton { text: "İptal"; clicked => { root.cancel-date-shift(); } }
                             AppButton { text: "Uygula"; primary: true; clicked => { root.save-date-shift(); } }
+                        }
+                        if root.status != "" : Text { text: root.status; font-size: 12px; color: #475569; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Toplu Tarih Kaydır (Sözleşme Bilgileri) ---
+    if root.logged-in && root.bulk-shift-open : Rectangle {
+        background: #00000080;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 900px;
+                    height: min(root.height - 60px, 620px);
+                    background: #ffffff;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: #cbd5e1;
+                    drop-shadow-blur: 12px;
+                    drop-shadow-color: #00000055;
+                    VerticalBox {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text { text: "Tarih Kaydır"; font-size: UiStyle.section-title-font-size; font-weight: 700; color: #1e3a8a; }
+                        Text { text: "Seçili sözleşme/parti kayıtlarında tarihleri gün olarak kaydırır."; font-size: UiStyle.label-font-size; color: #475569; wrap: word-wrap; }
+
+                        HorizontalLayout {
+                            spacing: 8px; height: 32px;
+                            Text { text: "Kaydırılacak Gün Sayısı:"; width: 180px; vertical-alignment: center; font-size: UiStyle.label-font-size; color: UiStyle.label-color; }
+                            AppButton { text: "-"; width: 32px; min-height: 28px; clicked => { root.adjust-bulk-shift-days(-1); } }
+                            LineEdit { text <=> root.bulk-shift-days; width: 80px; horizontal-stretch: 0; edited => { root.preview-bulk-date-shift(); } }
+                            AppButton { text: "+"; width: 32px; min-height: 28px; clicked => { root.adjust-bulk-shift-days(1); } }
+                            Rectangle { width: 12px; }
+                            CheckBox {
+                                text: "Tüm tarihleri kaydır";
+                                checked <=> root.bulk-shift-all;
+                                toggled => {
+                                    root.bulk-shift-ihale = root.bulk-shift-all;
+                                    root.bulk-shift-sozlesme = root.bulk-shift-all;
+                                    root.bulk-shift-ise-baslama = root.bulk-shift-all;
+                                    root.bulk-shift-parti-teslim = root.bulk-shift-all;
+                                    root.preview-bulk-date-shift();
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: #e2e8f0; }
+
+                        HorizontalLayout { spacing: 10px; height: 28px;
+                            CheckBox { width: 220px; text: "İhale Tarihi"; checked <=> root.bulk-shift-ihale; toggled => { root.bulk-shift-all = root.bulk-shift-ihale && root.bulk-shift-sozlesme && root.bulk-shift-ise-baslama && root.bulk-shift-parti-teslim; root.preview-bulk-date-shift(); } }
+                            Text { text: "Önizlemede gösterilir"; font-size: UiStyle.status-font-size; color: #64748b; vertical-alignment: center; }
+                        }
+                        HorizontalLayout { spacing: 10px; height: 28px;
+                            CheckBox { width: 220px; text: "Sözleşme Tarihi"; checked <=> root.bulk-shift-sozlesme; toggled => { root.bulk-shift-all = root.bulk-shift-ihale && root.bulk-shift-sozlesme && root.bulk-shift-ise-baslama && root.bulk-shift-parti-teslim; root.preview-bulk-date-shift(); } }
+                            Text { text: "Önizlemede gösterilir"; font-size: UiStyle.status-font-size; color: #64748b; vertical-alignment: center; }
+                        }
+                        HorizontalLayout { spacing: 10px; height: 28px;
+                            CheckBox { width: 220px; text: "İşe Başlama Tarihi"; checked <=> root.bulk-shift-ise-baslama; toggled => { root.bulk-shift-all = root.bulk-shift-ihale && root.bulk-shift-sozlesme && root.bulk-shift-ise-baslama && root.bulk-shift-parti-teslim; root.preview-bulk-date-shift(); } }
+                            Text { text: "Önizlemede gösterilir"; font-size: UiStyle.status-font-size; color: #64748b; vertical-alignment: center; }
+                        }
+                        HorizontalLayout { spacing: 10px; height: 28px;
+                            CheckBox { width: 220px; text: "Parti Son Teslim Tarihi"; checked <=> root.bulk-shift-parti-teslim; toggled => { root.bulk-shift-all = root.bulk-shift-ihale && root.bulk-shift-sozlesme && root.bulk-shift-ise-baslama && root.bulk-shift-parti-teslim; root.preview-bulk-date-shift(); } }
+                            Text { text: "Tek tek parti tarihleri önizlemede gösterilmez; seçili kayıtların parti teslim tarihleri kaydırılır."; font-size: UiStyle.status-font-size; color: #64748b; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+
+                        Text { text: "Önizleme (İhale / Sözleşme / İşe Başlama):"; font-size: UiStyle.label-font-size; font-weight: 700; color: #334155; }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #f8fafc;
+                            border-width: 1px;
+                            border-color: #cbd5e1;
+                            border-radius: 4px;
+                            VerticalLayout {
+                                Rectangle {
+                                    height: 28px; background: #e2e8f0;
+                                    HorizontalLayout {
+                                        padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                        Text { text: "Alan / Kayıt"; horizontal-stretch: 1; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                                        Text { text: "Eski Tarih"; width: 110px; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                                        Text { text: "Yeni Tarih"; width: 110px; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+                                    }
+                                }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for row in root.bulk-shift-preview: Rectangle {
+                                        height: 28px;
+                                        HorizontalLayout {
+                                            padding-left: 8px; padding-right: 8px; spacing: 8px;
+                                            Text { text: row.ihale_parti; horizontal-stretch: 1; font-size: 12px; vertical-alignment: center; overflow: elide; }
+                                            Text { text: row.eski_tarih; width: 110px; font-size: 12px; vertical-alignment: center; }
+                                            Text { text: row.yeni_tarih; width: 110px; font-size: 12px; color: #1d4ed8; vertical-alignment: center; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            AppButton { text: "İptal"; clicked => { root.cancel-bulk-date-shift(); } }
+                            AppButton { text: "Kaydırmayı (Ötelemeyi) Uygula"; primary: true; clicked => { root.save-bulk-date-shift(); } }
                         }
                         if root.status != "" : Text { text: root.status; font-size: 12px; color: #475569; wrap: word-wrap; }
                     }
