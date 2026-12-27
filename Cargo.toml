@@ -1,0 +1,24 @@
+[package]
+name = "ihale-gui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+slint = "1.19"
+rusqlite = { version = "0.31", features = ["bundled"] }
+pbkdf2 = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rust_xlsxwriter = "0.105"
+rfd = "0.18"
+chrono = "0.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+slint-build = "1.19"
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
