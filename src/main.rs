@@ -1741,18 +1741,24 @@ fn log_rows_for_search(rows: &[LogRow], query: &str, sort_col: i32, sort_desc: b
 /// Girdi satırları zaten takvim aramasından geçmiş olmalıdır.
 fn cal_summarize_rows(
     rows: &[TenderRow],
-    _today: chrono::NaiveDate,
-) -> std::collections::HashMap<String, (i32, i32, bool)> {
+    today: chrono::NaiveDate,
+) -> std::collections::HashMap<String, (i32, i32, bool, bool)> {
     let mut map = std::collections::HashMap::new();
     for r in rows {
         let Some(iso) = bulk_ui_date_iso(r.teslim.as_str()) else { continue; };
-        let entry = map.entry(iso).or_insert((0, 0, false));
+        let due = chrono::NaiveDate::parse_from_str(&iso, "%Y-%m-%d").ok();
+        let entry = map.entry(iso).or_insert((0, 0, false, false));
         entry.0 += 1;
         if r.s_odeme {
             entry.1 += 1;
-        }
-        if !r.s_odeme {
-            entry.2 = true;
+        } else if let Some(d) = due {
+            if d < today {
+                entry.2 = true; // gecikmiş / overdue
+            } else {
+                entry.3 = true; // henüz teslim tarihi gelmemiş / upcoming
+            }
+        } else {
+            entry.3 = true;
         }
     }
     map
@@ -1770,12 +1776,12 @@ struct MonthlySummary {
 }
 
 fn cal_build_days(
-    counts: &std::collections::HashMap<String, (i32, i32, bool)>,
+    counts: &std::collections::HashMap<String, (i32, i32, bool, bool)>,
     year: i32,
     month: i32,
 ) -> Vec<CalDay> {
     use chrono::{Datelike, NaiveDate};
-    let mut out = vec![CalDay { num: 0, count: 0, paid: 0, red: false }; 42];
+    let mut out = vec![CalDay { num: 0, count: 0, paid: 0, red: false, blue: false }; 42];
     let first = match NaiveDate::from_ymd_opt(year, month as u32, 1) {
         Some(d) => d,
         None => return out,
@@ -1793,8 +1799,8 @@ fn cal_build_days(
         let idx = start_col + (d as usize) - 1;
         if idx < 42 {
             let key = format!("{:04}-{:02}-{:02}", year, month, d);
-            let (count, paid, red) = counts.get(&key).copied().unwrap_or((0, 0, false));
-            out[idx] = CalDay { num: d, count, paid, red };
+            let (count, paid, red, blue) = counts.get(&key).copied().unwrap_or((0, 0, false, false));
+            out[idx] = CalDay { num: d, count, paid, red, blue };
         }
     }
     out
@@ -2576,6 +2582,12 @@ fn load_tender_summaries(status_filter: i32, filter: &str) -> Result<(Vec<Tender
         if status_filter == 2 && status != 2 { continue; }
         total_sum2 += a.total_amount;
         remaining_sum2 += a.remaining_amount;
+        let computed_teslim_suresi = {
+            let b = parse_date_opt("ise_baslama", &a.ise_baslama).ok().flatten();
+            let t = parse_date_opt("is_sonu", &a.is_sonu).ok().flatten();
+            let s = calc_teslim_suresi(b, t);
+            if s.is_empty() { a.teslim_suresi.clone() } else { s }
+        };
         out.push(TenderSummaryRow {
             selected: false,
             ikn: a.ikn.into(),
@@ -2584,7 +2596,7 @@ fn load_tender_summaries(status_filter: i32, filter: &str) -> Result<(Vec<Tender
             ihale_tarihi: a.ihale_tarihi.into(),
             sozlesme_tarihi: a.sozlesme_tarihi.into(),
             ise_baslama: a.ise_baslama.into(),
-            teslim_suresi: a.teslim_suresi.into(),
+            teslim_suresi: computed_teslim_suresi.into(),
             is_sonu: fmt_date(&a.is_sonu).into(),
             yaklasik_maliyet: fmt_money(a.yaklasik_maliyet).into(),
             sozlesme_tutari: fmt_money(a.sozlesme_tutari).into(),
@@ -2660,6 +2672,7 @@ fn ensure_ui_settings_table(conn: &rusqlite::Connection) -> Result<(), String> {
         "tab_active_bg TEXT",
         "tab_inactive_bg TEXT",
         "card_step_font_size REAL",
+        "theme_name TEXT",
     ] {
         let _ = conn.execute(&format!("ALTER TABLE ui_settings ADD COLUMN {}", col), []);
     }
@@ -2724,6 +2737,51 @@ fn load_ui_settings_for_user(ui: &MainWindow, username: &str) {
         style.set_tab_active_bg(slint::Brush::from(slint::Color::from_rgb_u8(0x25,0x63,0xEB)));
         style.set_tab_inactive_bg(slint::Brush::from(slint::Color::from_rgb_u8(0xBF,0xDB,0xFE)));
     }
+    let theme = conn.query_row("SELECT theme_name FROM ui_settings WHERE username=?1", rusqlite::params![username], |r| r.get::<_, Option<String>>(0)).ok().flatten().unwrap_or_else(|| "Açık Klasik".to_string());
+    if is_builtin_theme(&theme) {
+        apply_theme_preset(ui, &theme);
+    } else if !apply_custom_theme_from_db(ui, &theme) {
+        apply_theme_preset(ui, "Açık Klasik");
+    } else {
+        ui.set_ui_theme_name(theme.clone().into());
+    }
+    // Re-apply stored per-user overrides (font sizes + stored colors) on top of theme
+    if let Some((bfs, btc, bmw, lfs, lc, ct, cl, cv, th, tc, tab, sec, st, tab_a, tab_i, cstep)) = conn.query_row(
+        "SELECT button_font_size, button_text_color, button_min_width, label_font_size, label_color,
+                card_title_font_size, card_label_font_size, card_value_font_size,
+                table_header_font_size, table_cell_font_size, tab_font_size, section_title_font_size, status_font_size,
+                tab_active_bg, tab_inactive_bg, card_step_font_size
+         FROM ui_settings WHERE username=?1",
+        rusqlite::params![username],
+        |r| Ok((
+            r.get::<_, f64>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, String>(4)?,
+            r.get::<_, Option<f64>>(5)?, r.get::<_, Option<f64>>(6)?, r.get::<_, Option<f64>>(7)?,
+            r.get::<_, Option<f64>>(8)?, r.get::<_, Option<f64>>(9)?, r.get::<_, Option<f64>>(10)?, r.get::<_, Option<f64>>(11)?, r.get::<_, Option<f64>>(12)?,
+            r.get::<_, Option<String>>(13)?, r.get::<_, Option<String>>(14)?, r.get::<_, Option<f64>>(15)?,
+        )),
+    ).ok() {
+        let set_len = |v: f64, min: f64, max: f64, def: f32| -> f32 { if v >= min && v <= max { v as f32 } else { def } };
+        style.set_button_font_size(set_len(bfs, 10.0, 24.0, 13.0));
+        if bmw >= 40.0 && bmw <= 220.0 { style.set_button_min_width(bmw as f32); }
+        style.set_label_font_size(set_len(lfs, 10.0, 24.0, 13.0));
+        if let Some(c) = parse_hex_color(&btc) { style.set_button_text_color(slint::Brush::from(c)); }
+        if let Some(c) = parse_hex_color(&lc) { style.set_label_color(slint::Brush::from(c)); }
+        style.set_card_title_font_size(set_len(ct.unwrap_or(16.0), 10.0, 30.0, 16.0));
+        style.set_card_label_font_size(set_len(cl.unwrap_or(15.0), 10.0, 24.0, 15.0));
+        style.set_card_value_font_size(set_len(cv.unwrap_or(15.0), 10.0, 24.0, 15.0));
+        style.set_card_step_font_size(set_len(cstep.unwrap_or(15.0), 10.0, 24.0, 15.0));
+        style.set_table_header_font_size(set_len(th.unwrap_or(13.0), 10.0, 24.0, 13.0));
+        style.set_table_cell_font_size(set_len(tc.unwrap_or(13.0), 10.0, 24.0, 13.0));
+        style.set_tab_font_size(set_len(tab.unwrap_or(15.0), 10.0, 24.0, 15.0));
+        style.set_section_title_font_size(set_len(sec.unwrap_or(16.0), 10.0, 30.0, 16.0));
+        style.set_status_font_size(set_len(st.unwrap_or(12.0), 10.0, 24.0, 12.0));
+        if let Some(c) = tab_a.as_deref().and_then(parse_hex_color) { style.set_tab_active_bg(slint::Brush::from(c)); }
+        if let Some(c) = tab_i.as_deref().and_then(parse_hex_color) { style.set_tab_inactive_bg(slint::Brush::from(c)); }
+    }
+    ui.set_ui_theme_is_builtin(is_builtin_theme(&theme));
+    ui.set_ui_theme_name(theme_display_name(&theme).into());
+    ui.set_theme_save_name(theme.into());
+    refresh_theme_options(ui);
 }
 
 fn save_ui_settings_for_user(ui: &MainWindow) {
@@ -2750,20 +2808,296 @@ fn save_ui_settings_for_user(ui: &MainWindow) {
     let tab_a = color_to_hex(&style.get_tab_active_bg().color());
     let tab_i = color_to_hex(&style.get_tab_inactive_bg().color());
     let cstep = style.get_card_step_font_size() as f64;
+    let theme = normalize_theme_name(&ui.get_ui_theme_name().to_string()).to_string();
     let _ = conn.execute(
-        "INSERT INTO ui_settings(username, button_font_size, button_text_color, button_min_width, label_font_size, label_color, card_title_font_size, card_label_font_size, card_value_font_size, table_header_font_size, table_cell_font_size, tab_font_size, section_title_font_size, status_font_size, tab_active_bg, tab_inactive_bg, card_step_font_size)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+        "INSERT INTO ui_settings(username, button_font_size, button_text_color, button_min_width, label_font_size, label_color, card_title_font_size, card_label_font_size, card_value_font_size, table_header_font_size, table_cell_font_size, tab_font_size, section_title_font_size, status_font_size, tab_active_bg, tab_inactive_bg, card_step_font_size, theme_name)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
          ON CONFLICT(username) DO UPDATE SET
             button_font_size=excluded.button_font_size, button_text_color=excluded.button_text_color, button_min_width=excluded.button_min_width,
             label_font_size=excluded.label_font_size, label_color=excluded.label_color,
             card_title_font_size=excluded.card_title_font_size, card_label_font_size=excluded.card_label_font_size, card_value_font_size=excluded.card_value_font_size,
             table_header_font_size=excluded.table_header_font_size, table_cell_font_size=excluded.table_cell_font_size,
             tab_font_size=excluded.tab_font_size, section_title_font_size=excluded.section_title_font_size, status_font_size=excluded.status_font_size,
-            tab_active_bg=excluded.tab_active_bg, tab_inactive_bg=excluded.tab_inactive_bg, card_step_font_size=excluded.card_step_font_size",
-        rusqlite::params![username, bfs, btc, bmw, lfs, lc, ct, cl, cv, th, tc, tab, sec, st, tab_a, tab_i, cstep],
+            tab_active_bg=excluded.tab_active_bg, tab_inactive_bg=excluded.tab_inactive_bg, card_step_font_size=excluded.card_step_font_size,
+            theme_name=excluded.theme_name",
+        rusqlite::params![username, bfs, btc, bmw, lfs, lc, ct, cl, cv, th, tc, tab, sec, st, tab_a, tab_i, cstep, theme],
     );
 }
 
+
+
+fn ensure_ui_themes_table(conn: &rusqlite::Connection) -> Result<(), String> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS ui_themes (
+        name TEXT PRIMARY KEY,
+        owner_username TEXT NOT NULL,
+        page_bg TEXT, surface_bg TEXT, surface_alt_bg TEXT, border TEXT, border_strong TEXT,
+        text_color TEXT, text_muted TEXT, primary_color TEXT, primary_hover TEXT, primary_pressed TEXT, primary_soft TEXT,
+        button_text_color TEXT, label_color TEXT, tab_active_bg TEXT, tab_inactive_bg TEXT,
+        table_row_bg TEXT, table_row_alt_bg TEXT, table_selected_bg TEXT, table_selected_border TEXT, table_header_bg TEXT,
+        created_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS hidden_themes (name TEXT PRIMARY KEY, hidden_by TEXT, hidden_at TEXT);").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn is_theme_hidden(name: &str) -> bool {
+    let db_path = resolve_db_path();
+    let Ok(conn) = rusqlite::Connection::open(&db_path) else { return false; };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = ensure_ui_themes_table(&conn);
+    conn.query_row("SELECT 1 FROM hidden_themes WHERE name=?1", rusqlite::params![name], |_| Ok(())).is_ok()
+}
+
+fn builtin_theme_names() -> Vec<String> {
+    vec!["Açık Klasik".into(), "Okyanus Mavisi".into(), "Gül Kurusu".into(), "Koyu Gece".into(), "Orman Yeşili".into()]
+}
+
+fn theme_display_name(name: &str) -> String {
+    if name == "Açık Klasik" { "Açık Klasik (Varsayılan)".to_string() } else { name.to_string() }
+}
+fn normalize_theme_name(name: &str) -> &str {
+    let t = name.trim();
+    if t == "Açık Klasik (Varsayılan)" { "Açık Klasik" } else { t }
+}
+fn is_builtin_theme(name: &str) -> bool {
+    let n = normalize_theme_name(name);
+    builtin_theme_names().iter().any(|x| x == n)
+}
+
+fn load_custom_theme_names() -> Vec<(String, String)> { // (name, owner)
+    let db_path = resolve_db_path();
+    let Ok(conn) = rusqlite::Connection::open(&db_path) else { return vec![]; };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    if ensure_ui_themes_table(&conn).is_err() { return vec![]; }
+    let mut stmt = match conn.prepare("SELECT name, owner_username FROM ui_themes ORDER BY name COLLATE NOCASE") { Ok(s)=>s, Err(_)=>return vec![] };
+    let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?))).ok();
+    let mut out = vec![];
+    if let Some(rows) = rows { for r in rows.flatten() { out.push(r); } }
+    out
+}
+
+fn refresh_theme_options(ui: &MainWindow) {
+    let mut names: Vec<String> = builtin_theme_names().into_iter().filter(|n| !is_theme_hidden(n)).map(|n| theme_display_name(&n)).collect();
+    for (n, _owner) in load_custom_theme_names() { if !is_builtin_theme(&n) && !is_theme_hidden(&n) { names.push(n); } }
+    let items: Vec<slint::SharedString> = names.into_iter().map(Into::into).collect();
+    ui.set_theme_options(slint::ModelRc::new(slint::VecModel::from(items)));
+}
+
+fn apply_custom_theme_from_db(ui: &MainWindow, name: &str) -> bool {
+    let db_path = resolve_db_path();
+    let Ok(conn) = rusqlite::Connection::open(&db_path) else { return false; };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    if ensure_ui_themes_table(&conn).is_err() { return false; }
+    let row = conn.query_row(
+        "SELECT page_bg,surface_bg,surface_alt_bg,border,border_strong,text_color,text_muted,primary_color,primary_hover,primary_pressed,primary_soft,button_text_color,label_color,tab_active_bg,tab_inactive_bg,table_row_bg,table_row_alt_bg,table_selected_bg,table_selected_border,table_header_bg
+         FROM ui_themes WHERE name=?1",
+        rusqlite::params![name],
+        |r| Ok((
+            r.get::<_,Option<String>>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,Option<String>>(2)?, r.get::<_,Option<String>>(3)?, r.get::<_,Option<String>>(4)?,
+            r.get::<_,Option<String>>(5)?, r.get::<_,Option<String>>(6)?, r.get::<_,Option<String>>(7)?, r.get::<_,Option<String>>(8)?, r.get::<_,Option<String>>(9)?,
+            r.get::<_,Option<String>>(10)?, r.get::<_,Option<String>>(11)?, r.get::<_,Option<String>>(12)?, r.get::<_,Option<String>>(13)?, r.get::<_,Option<String>>(14)?,
+            r.get::<_,Option<String>>(15)?, r.get::<_,Option<String>>(16)?, r.get::<_,Option<String>>(17)?, r.get::<_,Option<String>>(18)?, r.get::<_,Option<String>>(19)?,
+        ))
+    ).ok();
+    let Some(v) = row else { return false; };
+    let style = ui.global::<UiStyle>();
+    let set = |val: &Option<String>, apply: &mut dyn FnMut(slint::Color)| {
+        if let Some(c) = val.as_deref().and_then(parse_hex_color) { apply(c); }
+    };
+    set(&v.0, &mut |c| style.set_page_bg(slint::Brush::from(c)));
+    set(&v.1, &mut |c| style.set_surface_bg(slint::Brush::from(c)));
+    set(&v.2, &mut |c| style.set_surface_alt_bg(slint::Brush::from(c)));
+    set(&v.3, &mut |c| style.set_border(slint::Brush::from(c)));
+    set(&v.4, &mut |c| style.set_border_strong(slint::Brush::from(c)));
+    set(&v.5, &mut |c| style.set_text(slint::Brush::from(c)));
+    set(&v.6, &mut |c| style.set_text_muted(slint::Brush::from(c)));
+    set(&v.7, &mut |c| style.set_primary(slint::Brush::from(c)));
+    set(&v.8, &mut |c| style.set_primary_hover(slint::Brush::from(c)));
+    set(&v.9, &mut |c| style.set_primary_pressed(slint::Brush::from(c)));
+    set(&v.10, &mut |c| style.set_primary_soft(slint::Brush::from(c)));
+    set(&v.11, &mut |c| style.set_button_text_color(slint::Brush::from(c)));
+    set(&v.12, &mut |c| style.set_label_color(slint::Brush::from(c)));
+    set(&v.13, &mut |c| style.set_tab_active_bg(slint::Brush::from(c)));
+    set(&v.14, &mut |c| style.set_tab_inactive_bg(slint::Brush::from(c)));
+    set(&v.15, &mut |c| style.set_table_row_bg(slint::Brush::from(c)));
+    set(&v.16, &mut |c| style.set_table_row_alt_bg(slint::Brush::from(c)));
+    set(&v.17, &mut |c| style.set_table_selected_bg(slint::Brush::from(c)));
+    set(&v.18, &mut |c| style.set_table_selected_border(slint::Brush::from(c)));
+    set(&v.19, &mut |c| style.set_table_header_bg(slint::Brush::from(c)));
+    ui.set_ui_theme_name(name.into());
+    true
+}
+
+fn save_named_theme(ui: &MainWindow, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() { return Err("Tema adı boş olamaz".into()); }
+    if is_builtin_theme(name) { return Err("Hazır temaların üzerine kaydedilemez. Farklı bir ad verin.".into()); }
+    let db_path = resolve_db_path();
+    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    ensure_ui_themes_table(&conn)?;
+    let current = ui.get_current_user().to_string();
+    let existing_owner: Option<String> = conn.query_row("SELECT owner_username FROM ui_themes WHERE name=?1", rusqlite::params![name], |r| r.get(0)).ok();
+    if let Some(owner) = existing_owner {
+        if owner != current {
+            return Err("Bu tema başka bir kullanıcı tarafından oluşturulmuş. Üzerine yalnız oluşturan kullanıcı kaydedebilir.".into());
+        }
+    }
+    let owner = current;
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let style = ui.global::<UiStyle>();
+    let g = |b: slint::Brush| color_to_hex(&b.color());
+    conn.execute(
+        "INSERT INTO ui_themes(name,owner_username,page_bg,surface_bg,surface_alt_bg,border,border_strong,text_color,text_muted,primary_color,primary_hover,primary_pressed,primary_soft,button_text_color,label_color,tab_active_bg,tab_inactive_bg,table_row_bg,table_row_alt_bg,table_selected_bg,table_selected_border,table_header_bg,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
+         ON CONFLICT(name) DO UPDATE SET owner_username=excluded.owner_username,page_bg=excluded.page_bg,surface_bg=excluded.surface_bg,surface_alt_bg=excluded.surface_alt_bg,border=excluded.border,border_strong=excluded.border_strong,text_color=excluded.text_color,text_muted=excluded.text_muted,primary_color=excluded.primary_color,primary_hover=excluded.primary_hover,primary_pressed=excluded.primary_pressed,primary_soft=excluded.primary_soft,button_text_color=excluded.button_text_color,label_color=excluded.label_color,tab_active_bg=excluded.tab_active_bg,tab_inactive_bg=excluded.tab_inactive_bg,table_row_bg=excluded.table_row_bg,table_row_alt_bg=excluded.table_row_alt_bg,table_selected_bg=excluded.table_selected_bg,table_selected_border=excluded.table_selected_border,table_header_bg=excluded.table_header_bg,created_at=excluded.created_at",
+        rusqlite::params![name, owner, g(style.get_page_bg()), g(style.get_surface_bg()), g(style.get_surface_alt_bg()), g(style.get_border()), g(style.get_border_strong()), g(style.get_text()), g(style.get_text_muted()), g(style.get_primary()), g(style.get_primary_hover()), g(style.get_primary_pressed()), g(style.get_primary_soft()), g(style.get_button_text_color()), g(style.get_label_color()), g(style.get_tab_active_bg()), g(style.get_tab_inactive_bg()), g(style.get_table_row_bg()), g(style.get_table_row_alt_bg()), g(style.get_table_selected_bg()), g(style.get_table_selected_border()), g(style.get_table_header_bg()), now],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn delete_named_theme(ui: &MainWindow, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() { return Err("Tema adı boş".into()); }
+    let db_path = resolve_db_path();
+    let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    ensure_ui_themes_table(&conn)?;
+    let current = ui.get_current_user().to_string();
+    let is_admin = ui.get_can_manage_users();
+    if is_builtin_theme(name) {
+        if !is_admin { return Err("Varsayılan temalar yalnızca admin tarafından silinebilir".into()); }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        conn.execute("INSERT OR REPLACE INTO hidden_themes(name, hidden_by, hidden_at) VALUES(?1,?2,?3)", rusqlite::params![name, current, now]).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let owner: Option<String> = conn.query_row("SELECT owner_username FROM ui_themes WHERE name=?1", rusqlite::params![name], |r| r.get(0)).ok();
+    let Some(owner) = owner else { return Err("Tema bulunamadı".into()); };
+    if current != owner && !is_admin { return Err("Bu temayı yalnız oluşturan kullanıcı veya admin silebilir".into()); }
+    conn.execute("DELETE FROM ui_themes WHERE name=?1", rusqlite::params![name]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn apply_theme_preset(ui: &MainWindow, name: &str) {
+    let name = normalize_theme_name(name);
+    let style = ui.global::<UiStyle>();
+    let set = |hex: &str| -> slint::Brush {
+        parse_hex_color(hex).map(slint::Brush::from).unwrap_or_else(|| slint::Brush::from(slint::Color::from_rgb_u8(0x33,0x41,0x55)))
+    };
+    match name {
+        "Okyanus Mavisi" => {
+            style.set_page_bg(set("#EAF2F8"));
+            style.set_surface_bg(set("#F7FBFF"));
+            style.set_surface_alt_bg(set("#EDF4FA"));
+            style.set_border(set("#C5D9EA"));
+            style.set_border_strong(set("#8FB3D1"));
+            style.set_text(set("#16324A"));
+            style.set_text_muted(set("#3E5C76"));
+            style.set_primary(set("#1D6FA3"));
+            style.set_primary_hover(set("#2A84BD"));
+            style.set_primary_pressed(set("#155D8A"));
+            style.set_primary_soft(set("#D9ECF8"));
+            style.set_button_text_color(set("#134B73"));
+            style.set_label_color(set("#2F4F66"));
+            style.set_tab_active_bg(set("#1D6FA3"));
+            style.set_tab_inactive_bg(set("#CFE5F5"));
+            style.set_table_row_bg(set("#F7FBFF"));
+            style.set_table_row_alt_bg(set("#EDF5FB"));
+            style.set_table_selected_bg(set("#B9D7EE"));
+            style.set_table_selected_border(set("#7FB4DA"));
+            style.set_table_header_bg(set("#DCEBF6"));
+        }
+        "Gül Kurusu" => {
+            style.set_page_bg(set("#FAF1F3"));
+            style.set_surface_bg(set("#FFF9FA"));
+            style.set_surface_alt_bg(set("#F8EFF1"));
+            style.set_border(set("#E8D2D8"));
+            style.set_border_strong(set("#D3AEB9"));
+            style.set_text(set("#4A2E35"));
+            style.set_text_muted(set("#7A5A63"));
+            style.set_primary(set("#C96B85"));
+            style.set_primary_hover(set("#D88399"));
+            style.set_primary_pressed(set("#B25772"));
+            style.set_primary_soft(set("#F7E3E8"));
+            style.set_button_text_color(set("#8E3F5B"));
+            style.set_label_color(set("#6B4A55"));
+            style.set_tab_active_bg(set("#C96B85"));
+            style.set_tab_inactive_bg(set("#F2D9E1"));
+            style.set_table_row_bg(set("#FFF9FA"));
+            style.set_table_row_alt_bg(set("#FBEFF2"));
+            style.set_table_selected_bg(set("#EBC3CF"));
+            style.set_table_selected_border(set("#D8A7B6"));
+            style.set_table_header_bg(set("#F3E3E8"));
+        }
+        "Koyu Gece" => {
+            style.set_page_bg(set("#1B2430"));
+            style.set_surface_bg(set("#243041"));
+            style.set_surface_alt_bg(set("#202B3A"));
+            style.set_border(set("#3A4A5E"));
+            style.set_border_strong(set("#5A6E86"));
+            style.set_text(set("#E6EDF5"));
+            style.set_text_muted(set("#B7C5D6"));
+            style.set_primary(set("#4C8DFF"));
+            style.set_primary_hover(set("#6AA2FF"));
+            style.set_primary_pressed(set("#2F6FE0"));
+            style.set_primary_soft(set("#2D3E57"));
+            style.set_button_text_color(set("#DCEBFF"));
+            style.set_label_color(set("#D3DEEA"));
+            style.set_tab_active_bg(set("#3B82F6"));
+            style.set_tab_inactive_bg(set("#33485F"));
+            style.set_table_row_bg(set("#243041"));
+            style.set_table_row_alt_bg(set("#2B394C"));
+            style.set_table_selected_bg(set("#445D79"));
+            style.set_table_selected_border(set("#6AA2FF"));
+            style.set_table_header_bg(set("#2C3A4D"));
+        }
+        "Orman Yeşili" => {
+            style.set_page_bg(set("#1E2A24"));
+            style.set_surface_bg(set("#27352D"));
+            style.set_surface_alt_bg(set("#223029"));
+            style.set_border(set("#3E5448"));
+            style.set_border_strong(set("#5F7A6B"));
+            style.set_text(set("#E8F1EC"));
+            style.set_text_muted(set("#C1D3C9"));
+            style.set_primary(set("#4FAE7B"));
+            style.set_primary_hover(set("#67C08F"));
+            style.set_primary_pressed(set("#3D9165"));
+            style.set_primary_soft(set("#30463B"));
+            style.set_button_text_color(set("#DFF5E9"));
+            style.set_label_color(set("#D3E5DA"));
+            style.set_tab_active_bg(set("#3F9D6E"));
+            style.set_tab_inactive_bg(set("#3A4F44"));
+            style.set_table_row_bg(set("#27352D"));
+            style.set_table_row_alt_bg(set("#2F3F36"));
+            style.set_table_selected_bg(set("#476A58"));
+            style.set_table_selected_border(set("#7BC9A1"));
+            style.set_table_header_bg(set("#314238"));
+        }
+        _ => { // "Açık Klasik" / default
+            style.set_page_bg(set("#EDF1F5"));
+            style.set_surface_bg(set("#FFFFFF"));
+            style.set_surface_alt_bg(set("#F1F5F9"));
+            style.set_border(set("#CBD5E1"));
+            style.set_border_strong(set("#94A3B8"));
+            style.set_text(set("#1E293B"));
+            style.set_text_muted(set("#475569"));
+            style.set_primary(set("#2563EB"));
+            style.set_primary_hover(set("#3B82F6"));
+            style.set_primary_pressed(set("#1D4ED8"));
+            style.set_primary_soft(set("#DBEAFE"));
+            style.set_button_text_color(set("#1E3A8A"));
+            style.set_label_color(set("#334155"));
+            style.set_tab_active_bg(set("#2563EB"));
+            style.set_tab_inactive_bg(set("#BFDBFE"));
+            style.set_table_row_bg(set("#FFFFFF"));
+            style.set_table_row_alt_bg(set("#EEF2F7"));
+            style.set_table_selected_bg(set("#AFCBFF"));
+            style.set_table_selected_border(set("#60A5FA"));
+            style.set_table_header_bg(set("#E2E8F0"));
+        }
+    }
+    ui.set_ui_theme_name(name.into());
+}
 fn main() -> Result<(), slint::PlatformError> {
     // Masaüstü parite hedefi için öntanımlı olarak winit + software renderer kullan.
     // GL/femtovg arka ucunda ekran görüntüsü/uzak masaüstü araçları pencereden
@@ -4971,6 +5305,7 @@ fn main() -> Result<(), slint::PlatformError> {
         // Load column visibility settings
         let cols = load_column_settings(&user);
         apply_column_vis(&ui, cols);
+        refresh_theme_options(&ui);
         ui.set_settings_active_tab(0); // Default to Column Settings tab
         ui.set_settings_editing(true);
     });
@@ -6477,6 +6812,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         load_ui_settings_for_user(&ui, &u);
                         let active: i64 = conn.query_row("SELECT COUNT(*) FROM active_sessions", [], |r| r.get(0)).unwrap_or(0);
                         ui.set_active_count(active.to_string().into());
+                        ui.set_active_tab(0);
                         ui.set_logged_in(true);
                         ui.set_status("Otomatik giriş".into());
                         ui.invoke_load_data();
@@ -6491,6 +6827,77 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_save_ui_settings(move || {
         let Some(ui) = ui_weak_save_ui.upgrade() else { return; };
         save_ui_settings_for_user(&ui);
+    });
+
+    // apply-theme
+    let ui_weak_theme = ui.as_weak();
+    ui.on_apply_theme(move |name| {
+        let name = normalize_theme_name(&name).to_string();
+        let Some(ui) = ui_weak_theme.upgrade() else { return; };
+        if is_builtin_theme(&name) {
+            apply_theme_preset(&ui, &name);
+        } else if !apply_custom_theme_from_db(&ui, &name) {
+            ui.set_status(format!("Tema bulunamadı: {}", name).into());
+            return;
+        }
+        ui.set_ui_theme_name(theme_display_name(&name).into());
+        ui.set_theme_save_name(name.clone().into());
+        ui.set_ui_theme_is_builtin(is_builtin_theme(&name));
+        save_ui_settings_for_user(&ui);
+        let user = ui.get_current_user().to_string();
+        log_action(&user, "THEME_CHANGED", &format!("Tema: {} (kullanıcı: {})", name, user));
+        ui.set_status(format!("Tema uygulandı: {}", name).into());
+    });
+
+    // save-theme
+    let ui_weak_save_theme = ui.as_weak();
+    ui.on_save_theme(move |name| {
+        let Some(ui) = ui_weak_save_theme.upgrade() else { return; };
+        let name = normalize_theme_name(&name).to_string();
+        match save_named_theme(&ui, &name) {
+            Ok(()) => {
+                refresh_theme_options(&ui);
+                ui.set_ui_theme_name(theme_display_name(&name).into());
+                ui.set_theme_save_name(name.clone().into());
+                ui.set_ui_theme_is_builtin(false);
+                save_ui_settings_for_user(&ui);
+                let user = ui.get_current_user().to_string();
+                log_action(&user, "THEME_SAVED", &format!("Tema kaydedildi: {} (kullanıcı: {})", name, user));
+                ui.set_status(format!("Tema kaydedildi: {}", name).into());
+            }
+            Err(e) => {
+                let msg = format!("{}", e);
+                ui.set_status(format!("HATA: {}", msg).into());
+                ui.set_bulk_alert_reload(false);
+                ui.set_bulk_alert_title("Tema Kaydetme Hatası".into());
+                ui.set_bulk_alert_message(msg.into());
+                ui.set_bulk_alert_open(true);
+            }
+        }
+    });
+
+    // delete-theme
+    let ui_weak_del_theme = ui.as_weak();
+    ui.on_delete_theme(move |name| {
+        let Some(ui) = ui_weak_del_theme.upgrade() else { return; };
+        let name = normalize_theme_name(&name).to_string();
+        match delete_named_theme(&ui, &name) {
+            Ok(()) => {
+                refresh_theme_options(&ui);
+                let current = normalize_theme_name(&ui.get_ui_theme_name().to_string()).to_string();
+                if current == name {
+                    apply_theme_preset(&ui, "Açık Klasik");
+                    ui.set_ui_theme_is_builtin(true);
+                    ui.set_ui_theme_name(theme_display_name("Açık Klasik").into());
+                    ui.set_theme_save_name("Açık Klasik".into());
+                    save_ui_settings_for_user(&ui);
+                }
+                let user = ui.get_current_user().to_string();
+                log_action(&user, "THEME_DELETED", &format!("Tema silindi: {} (kullanıcı: {})", name, user));
+                ui.set_status(format!("Tema silindi: {}", name).into());
+            }
+            Err(e) => ui.set_status(format!("HATA: {}", e).into()),
+        }
     });
 
     // open-bulk-edit
@@ -7783,6 +8190,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
                 apply_user_context(&ui, &u, &r);
                 load_ui_settings_for_user(&ui, &u);
+                ui.set_active_tab(0);
                 ui.set_logged_in(true);
                 ui.set_login_error("".into());
                 ui.set_password("".into());
