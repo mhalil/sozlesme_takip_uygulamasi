@@ -2604,14 +2604,14 @@ fn load_parts_for(ikn: &str, firma: &str) -> Result<(Vec<PartRow>, f64), String>
     ).map_err(|e| e.to_string())?;
     let rows = stmt.query_map(rusqlite::params![ikn, firma], |r| {
         let rowid: i64 = r.get(0)?;
-        let parti: Option<String> = r.get(1)?;
-        let teslim: Option<String> = r.get(2)?;
-        let miktar = value_to_f64(r.get::<_, Option<rusqlite::types::Value>>(3)?.unwrap_or(rusqlite::types::Value::Null));
-        let tutar = value_to_f64(r.get::<_, Option<rusqlite::types::Value>>(4)?.unwrap_or(rusqlite::types::Value::Null));
-        let fatura = value_to_f64(r.get::<_, Option<rusqlite::types::Value>>(5)?.unwrap_or(rusqlite::types::Value::Null));
-        let odeme = value_to_f64(r.get::<_, Option<rusqlite::types::Value>>(6)?.unwrap_or(rusqlite::types::Value::Null));
-        let aciklama: Option<String> = r.get(7)?;
-        Ok((rowid, parti.unwrap_or_default(), teslim.unwrap_or_default(), miktar, tutar, fatura, odeme, aciklama.unwrap_or_default()))
+        let parti = value_to_string(r.get::<_, rusqlite::types::Value>(1)?);
+        let teslim = value_to_string(r.get::<_, rusqlite::types::Value>(2)?);
+        let miktar = value_to_f64(r.get::<_, rusqlite::types::Value>(3)?);
+        let tutar = value_to_f64(r.get::<_, rusqlite::types::Value>(4)?);
+        let fatura = value_to_f64(r.get::<_, rusqlite::types::Value>(5)?);
+        let odeme = value_to_f64(r.get::<_, rusqlite::types::Value>(6)?);
+        let aciklama = value_to_string(r.get::<_, rusqlite::types::Value>(7)?);
+        Ok((rowid, parti, teslim, miktar, tutar, fatura, odeme, aciklama))
     }).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut pending = 0.0f64;
@@ -6843,12 +6843,14 @@ fn main() -> Result<(), slint::PlatformError> {
                     let new_soz = if do_soz { shift_date_str(&soz_t, days) } else { None };
                     let new_ise = if do_ise { shift_date_str(&ise_t, days) } else { None };
                     if new_ihale.is_some() || new_soz.is_some() || new_ise.is_some() {
+                        // Sözleşme alanları tüm sözleşme satırlarında tutarlı kalsın; SonGuncelleme sadece seçili partilere yazılsın.
                         conn.execute(
-                            r#"UPDATE data SET "Ihale Tarihi"=COALESCE(?1,"Ihale Tarihi"), "Sozlesme Tarihi"=COALESCE(?2,"Sozlesme Tarihi"), "Ise Baslama Tarihi"=COALESCE(?3,"Ise Baslama Tarihi"), "SonGuncelleme"=?4 WHERE "IKN"=?5 AND "Yuklenici Firma"=?6"#,
-                            rusqlite::params![new_ihale, new_soz, new_ise, audit, ikn, firma],
+                            r#"UPDATE data SET "Ihale Tarihi"=COALESCE(?1,"Ihale Tarihi"), "Sozlesme Tarihi"=COALESCE(?2,"Sozlesme Tarihi"), "Ise Baslama Tarihi"=COALESCE(?3,"Ise Baslama Tarihi") WHERE "IKN"=?4 AND "Yuklenici Firma"=?5"#,
+                            rusqlite::params![new_ihale, new_soz, new_ise, ikn, firma],
                         ).map_err(|e| e.to_string())?;
                     }
                 }
+                let mut row_touched = false;
                 if do_parti {
                     if let Some(new_teslim) = shift_date_str(&teslim_t, days) {
                         // recalc delivery duration using (possibly shifted) ise baslama
@@ -6861,6 +6863,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             rusqlite::params![new_teslim, yeni_sure, audit, rid],
                         ).map_err(|e| e.to_string())?;
                         n += 1;
+                        row_touched = true;
                     }
                 } else {
                     // if ise baslama shifted, recalc part delivery durations for this row
@@ -6873,8 +6876,14 @@ fn main() -> Result<(), slint::PlatformError> {
                                 r#"UPDATE data SET "Parti Teslim Suresi"=?1, "SonGuncelleme"=?2 WHERE rowid=?3"#,
                                 rusqlite::params![yeni_sure, audit, rid],
                             ).map_err(|e| e.to_string())?;
+                            row_touched = true;
                         }
                     }
+                }
+                // Sözleşme tarihi alanları değiştiyse ama parti satırı yukarıda güncellenmediyse,
+                // SonGuncelleme sadece bu seçili partiye yazılsın (diğer partilere değil).
+                if !row_touched && (do_ihale || do_soz || do_ise) {
+                    conn.execute(r#"UPDATE data SET "SonGuncelleme"=?1 WHERE rowid=?2"#, rusqlite::params![audit, rid]).map_err(|e| e.to_string())?;
                 }
             }
             Ok(n)
